@@ -274,6 +274,10 @@ NSString *hood_window_title(AXUIElementRef window) {
     return title;
 }
 
+int32_t hood_window_is_minimized(AXUIElementRef window) {
+    return [hood_ax_value(window,kAXMinimizedAttribute) boolValue];
+}
+
 void hood_toggle_window(int32_t pid, AXUIElementRef window) {
     NSRunningApplication *app=[NSRunningApplication runningApplicationWithProcessIdentifier:pid];
     id minimizedValue=hood_ax_value(window,kAXMinimizedAttribute);

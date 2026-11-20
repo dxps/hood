@@ -44,6 +44,7 @@ foreign hood_native {
 	hood_accessibility_trusted :: proc "c" () -> i32 ---
 	hood_copy_windows :: proc "c" (pid: i32) -> cf.ArrayRef ---
 	hood_window_title :: proc "c" (window: cf.TypeRef) -> ^ns.Object ---
+	hood_window_is_minimized :: proc "c" (window: cf.TypeRef) -> i32 ---
 	hood_toggle_window :: proc "c" (pid: i32, window: cf.TypeRef) ---
 	hood_close_window :: proc "c" (window: cf.TypeRef) -> i32 ---
 	hood_tooltip_create :: proc "c" () -> ^ns.Object ---

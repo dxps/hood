@@ -149,12 +149,12 @@ load_pinned_app :: proc(workspace: ^ns.Object, identifier: string) -> (App, bool
 	}, true
 }
 
-refresh_apps :: proc(workspace: ^ns.Object, apps: ^[dynamic]App, pinned, app_order: []string, separate_windows: bool) -> i32 {
+refresh_apps :: proc(workspace: ^ns.Object, apps: ^[dynamic]App, pinned, app_order: []string, separate_windows, accessibility_trusted: bool) -> i32 {
 	pool := send(^ns.Object, native_class("NSAutoreleasePool"), "new")
 	defer notify(pool, "drain")
 
 	running := send(^ns.Object, workspace, "runningApplications")
-	// Include minimized windows and windows on other Spaces, not just on-screen ones.
+	// Include off-screen windows that Core Graphics still reports.
 	windows := nil if separate_windows else cg.WindowListCopyWindowInfo(.All, 0)
 	defer if windows != nil {
 		cf.Release(cast(cf.TypeRef)windows)
@@ -167,7 +167,9 @@ refresh_apps :: proc(workspace: ^ns.Object, apps: ^[dynamic]App, pinned, app_ord
 		}
 		pid := send(i32, app, "processIdentifier")
 		bundle_id := app_bundle_identifier(app)
-		if !separate_windows && pinned_app_index(pinned, bundle_id) < 0 && !application_has_window(windows, pid) {
+		if !separate_windows && pinned_app_index(pinned, bundle_id) < 0 &&
+		   !application_has_window(windows, pid) &&
+		   !(accessibility_trusted && application_has_accessible_window(pid)) {
 			continue
 		}
 		candidate: App
@@ -261,6 +263,16 @@ refresh_apps :: proc(workspace: ^ns.Object, apps: ^[dynamic]App, pinned, app_ord
 	return send(i32, send(^ns.Object, workspace, "frontmostApplication"), "processIdentifier")
 }
 
+application_has_accessible_window :: proc(pid: i32) -> bool {
+	// Accessibility can report minimized windows missing from Core Graphics.
+	windows := hood_copy_windows(pid)
+	if windows == nil {
+		return false
+	}
+	defer cf.Release(cast(cf.TypeRef)windows)
+	return cf.ArrayGetCount(windows) > 0
+}
+
 free_apps :: proc(apps: [dynamic]App) {
 	for app in apps {
 		delete(app.bundle_id)
@@ -289,6 +301,11 @@ refresh_window_entries :: proc(entries: ^[dynamic]App, apps: []App, pinned: []st
 	next: [dynamic]App
 	ranks: map[u64]int
 	defer delete(ranks)
+	windows_snapshot: cf.ArrayRef
+	snapshot_loaded := false
+	defer if windows_snapshot != nil {
+		cf.Release(cast(cf.TypeRef)windows_snapshot)
+	}
 	for &app, rank in apps {
 		windows: cf.ArrayRef
 		if app.pid != 0 {
@@ -318,11 +335,7 @@ refresh_window_entries :: proc(entries: ^[dynamic]App, apps: []App, pinned: []st
 		if windows != nil {
 			app.windows_empty = count == 0
 		}
-		if count == 0 && pinned_app_index(pinned, app.bundle_id) >= 0 {
-			entry := clone_app_entry(app, strings.clone(app.name))
-			ranks[entry.order_id] = rank
-			append(&next, entry)
-		}
+		first := len(next)
 		for index in 0 ..< count {
 			window := cf.ArrayGetValueAtIndex(windows, index)
 			id: u64
@@ -340,6 +353,32 @@ refresh_window_entries :: proc(entries: ^[dynamic]App, apps: []App, pinned: []st
 			entry.order_id = id
 			entry.ax_window = cf.Retain(window)
 			ranks[id] = rank
+			append(&next, entry)
+		}
+		for previous in entries^ {
+			if previous.pid == app.pid && previous.ax_window != nil &&
+			   previous.order_id not_in ranks && hood_window_is_minimized(previous.ax_window) != 0 {
+				entry := clone_app_entry(previous, strings.clone(previous.name))
+				entry.ax_window = cf.Retain(previous.ax_window)
+				ranks[entry.order_id] = rank
+				append(&next, entry)
+			}
+		}
+		if len(next) != first {
+			continue
+		}
+		keep_app := pinned_app_index(pinned, app.bundle_id) >= 0
+		if !keep_app && app.pid != 0 {
+			// Keep an app entry when Core Graphics still sees a window that AX omitted.
+			if !snapshot_loaded {
+				windows_snapshot = cg.WindowListCopyWindowInfo(.All, 0)
+				snapshot_loaded = true
+			}
+			keep_app = windows_snapshot != nil && application_has_window(windows_snapshot, app.pid)
+		}
+		if keep_app {
+			entry := clone_app_entry(app, strings.clone(app.name))
+			ranks[entry.order_id] = rank
 			append(&next, entry)
 		}
 	}
@@ -578,12 +617,14 @@ run_shelf :: proc() {
 		}
 		check_mode := now >= next_refresh || now >= next_app_refresh
 		show_windows := separate_windows
+		accessibility_trusted := false
 		if check_mode {
-			show_windows = settings.separate_windows && hood_accessibility_trusted() != 0
+			accessibility_trusted = hood_accessibility_trusted() != 0
+			show_windows = settings.separate_windows && accessibility_trusted
 		}
 		if now >= next_app_refresh || separate_windows != show_windows {
 			separate_windows = show_windows
-			active_pid = refresh_apps(workspace, &grouped_apps, pinned_apps[:], app_order[:], separate_windows)
+			active_pid = refresh_apps(workspace, &grouped_apps, pinned_apps[:], app_order[:], separate_windows, accessibility_trusted)
 			if separate_windows {
 				refresh_window_entries(&window_entries, grouped_apps[:], pinned_apps[:])
 			} else {
